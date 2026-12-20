@@ -84,6 +84,12 @@ bazel test //:kvm_verity_kernel_build_test
 
 The C module target uses the existing module-enabled `@e2e_x86_64//:kernel`
 directly; it does not introduce a separate kernel configuration.
+`//:composite_c_module` and its per-kernel variants build one module from two
+C sources and a private header: a symbol exported from the glue source is
+called from the other source's module init. The
+`linux_*_composite_c_module_test` targets load it under QEMU on x86_64 and
+aarch64 for both catalog releases, and the modversions, srcversions and armv7
+build tests cover it as well.
 
 The KVM fixture enables the generic, Intel, and AMD KVM implementations. The
 verity fixture enables the device-mapper verity target and signed root-hash
