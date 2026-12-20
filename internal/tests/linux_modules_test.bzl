@@ -1,8 +1,8 @@
-"""Analysis tests for the public Rust-for-Linux module rule."""
+"""Analysis tests for the public out-of-tree module rules."""
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts", "unittest")
 load("//internal:linux_module_actions.bzl", "linux_module_actions")
-load("//internal:linux_modules.bzl", "linux_module", "linux_module_sdk")
+load("//internal:linux_modules.bzl", "linux_cc_module", "linux_module", "linux_module_sdk")
 load("//internal:providers.bzl", "LinuxModuleInfo", "LinuxModuleSdkInfo", "LinuxVmlinuxInfo")
 
 visibility("private")
@@ -330,6 +330,36 @@ def _module_sanitizer_flags_test_impl(ctx):
 
 _module_sanitizer_flags_test = unittest.make(_module_sanitizer_flags_test_impl)
 
+def _cc_module_duplicate_object_failure_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    asserts.expect_failure(env, "both compile to shared.o")
+    return analysistest.end(env)
+
+_cc_module_duplicate_object_failure_test = analysistest.make(
+    _cc_module_duplicate_object_failure_test_impl,
+    expect_failure = True,
+)
+
+def _cc_module_self_named_failure_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    asserts.expect_failure(env, "has the module's own name")
+    return analysistest.end(env)
+
+_cc_module_self_named_failure_test = analysistest.make(
+    _cc_module_self_named_failure_test_impl,
+    expect_failure = True,
+)
+
+def _cc_module_missing_source_failure_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    asserts.expect_failure(env, "requires at least one C source")
+    return analysistest.end(env)
+
+_cc_module_missing_source_failure_test = analysistest.make(
+    _cc_module_missing_source_failure_test_impl,
+    expect_failure = True,
+)
+
 def _module_sdk_arch_failure_test_impl(ctx):
     env = analysistest.begin(ctx)
     asserts.expect_failure(env, "declares Linux ARCH arm (profile armv7, SRCARCH arm), but")
@@ -381,6 +411,47 @@ def linux_module_test_suite(name):
         name = name + "_dependency_mismatch_test",
         target_under_test = ":" + module,
     )
+    cc_duplicate_object = name + "_cc_duplicate_object"
+    linux_cc_module(
+        name = cc_duplicate_object,
+        kernel = ":" + kernel,
+        srcs = [
+            "cc_module/first/shared.c",
+            "cc_module/second/shared.c",
+        ],
+        tags = ["manual"],
+    )
+    _cc_module_duplicate_object_failure_test(
+        name = name + "_cc_duplicate_object_test",
+        target_under_test = ":" + cc_duplicate_object,
+    )
+
+    # The composite object is named after the target, so a member source may
+    # not share that name.
+    linux_cc_module(
+        name = "cc_module_self_named",
+        kernel = ":" + kernel,
+        srcs = [
+            "cc_module/cc_module_self_named.c",
+            "cc_module/glue.c",
+        ],
+        tags = ["manual"],
+    )
+    _cc_module_self_named_failure_test(
+        name = name + "_cc_self_named_test",
+        target_under_test = ":cc_module_self_named",
+    )
+    cc_missing_source = name + "_cc_missing_source"
+    linux_cc_module(
+        name = cc_missing_source,
+        kernel = ":" + kernel,
+        srcs = ["cc_module/glue.h"],
+        tags = ["manual"],
+    )
+    _cc_module_missing_source_failure_test(
+        name = name + "_cc_missing_source_test",
+        target_under_test = ":" + cc_missing_source,
+    )
     command_flags_test = name + "_command_flags_test"
     _module_command_flags_test(name = command_flags_test)
     root_objtool_policy_test = name + "_root_objtool_policy_test"
@@ -398,6 +469,9 @@ def linux_module_test_suite(name):
     native.test_suite(
         name = name,
         tests = [
+            ":" + name + "_cc_duplicate_object_test",
+            ":" + name + "_cc_missing_source_test",
+            ":" + name + "_cc_self_named_test",
             ":" + name + "_dependency_mismatch_test",
             ":" + btf_flags_test,
             ":" + command_flags_test,

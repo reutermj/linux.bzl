@@ -148,12 +148,12 @@ def _compile_external_rust(ctx, sdk, crate_root, crate_name):
         "Processing Rust-for-Linux module with objtool %{label}",
     )
 
-def _external_c_arguments(ctx, sdk, source, module_name, output = None, preprocess = False, depfile = None):
+def _external_c_arguments(ctx, sdk, unit, module_name, include_anchors, output = None, preprocess = False, depfile = None):
     args = ctx.actions.args()
     linux_module_actions.add_target_c_flags(args, sdk.target_c_flags)
     args.add_all(linux_module_cc_helpers.module_flags("m"))
     args.add_all(linux_module_cc_helpers.object_name_flags(
-        module_name + ".o",
+        unit.object,
         module_name + ".o",
     ))
     args.add_all(linux_module_actions.module_metadata_sanitizer_flags(
@@ -161,7 +161,8 @@ def _external_c_arguments(ctx, sdk, source, module_name, output = None, preproce
         sdk.target_c_flags.source_root,
         sdk.version,
     ))
-    add_directory_arg(args, directory_anchor(source), format = "-I%s")
+    for anchor in include_anchors:
+        add_directory_arg(args, anchor, format = "-I%s")
     args.add_all(ctx.attr.copts)
     if preprocess:
         args.add_all(["-E", "-D__GENKSYMS__"])
@@ -171,15 +172,16 @@ def _external_c_arguments(ctx, sdk, source, module_name, output = None, preproce
             args.add("-MF")
             args.add(depfile)
         args.add("-c")
-    args.add(source)
+    args.add(unit.source)
     if output != None:
         args.add("-o")
         args.add(output)
     return args
 
-def _compile_external_c(ctx, sdk, source, module_name):
-    raw = ctx.actions.declare_file(ctx.label.name + ".external/" + module_name + ".o.raw")
-    depfile = ctx.actions.declare_file(ctx.label.name + ".external/" + module_name + ".o.d")
+def _compile_external_c(ctx, sdk, unit, module_name, include_anchors, local_files, objtool_mode):
+    stem = unit.object[:-len(".o")]
+    raw = ctx.actions.declare_file(ctx.label.name + ".external/" + stem + ".o.raw")
+    depfile = ctx.actions.declare_file(ctx.label.name + ".external/" + stem + ".o.d")
     path_mapped_run(
         ctx.actions,
         executable = sdk.target.compiler,
@@ -188,25 +190,26 @@ def _compile_external_c(ctx, sdk, source, module_name):
         arguments = [_external_c_arguments(
             ctx,
             sdk,
-            source,
+            unit,
             module_name,
+            include_anchors,
             output = raw,
             depfile = depfile,
         )],
         mnemonic = "LinuxCModuleCompile",
-        progress_message = "Compiling out-of-tree C Linux module %{label}",
+        progress_message = "Compiling out-of-tree C Linux module %s %%{label}" % unit.object,
     )
 
-    out = ctx.actions.declare_file(ctx.label.name + ".external/" + module_name + ".o")
+    out = ctx.actions.declare_file(ctx.label.name + ".external/" + unit.object)
     out = linux_module_actions.process_objtool(
         ctx,
         sdk.config,
         sdk.objtool,
         raw,
         out,
-        "module",
+        objtool_mode,
         "LinuxCModuleObjtool",
-        "Processing out-of-tree C Linux module with objtool %{label}",
+        "Processing out-of-tree C Linux module %s with objtool %%{label}" % unit.object,
     )
     symversion_record = None
     symversion_cmd = None
@@ -216,7 +219,7 @@ def _compile_external_c(ctx, sdk, source, module_name):
         if not sdk.genksyms:
             fail("%s requires a configured genksyms tool for CONFIG_MODVERSIONS=y" % ctx.label)
         cmd = ctx.actions.declare_file(
-            ctx.label.name + ".external/symversions/" + module_name + ".o.cmd",
+            ctx.label.name + ".external/symversions/" + unit.object + ".cmd",
         )
         runner_args = ctx.actions.args()
         runner_args.add("-mode", "c")
@@ -230,7 +233,7 @@ def _compile_external_c(ctx, sdk, source, module_name):
         extra_inputs = []
         if not linux_module_actions.version_at_least(sdk.version, 6, 18):
             reference = ctx.actions.declare_file(
-                ctx.label.name + ".external/symversions/" + module_name + ".symref",
+                ctx.label.name + ".external/symversions/" + stem + ".symref",
             )
             ctx.actions.write(reference, "")
             runner_args.add("-reference", reference)
@@ -247,8 +250,9 @@ def _compile_external_c(ctx, sdk, source, module_name):
                 _external_c_arguments(
                     ctx,
                     sdk,
-                    source,
+                    unit,
                     module_name,
+                    include_anchors,
                     preprocess = True,
                 ),
             ],
@@ -257,25 +261,25 @@ def _compile_external_c(ctx, sdk, source, module_name):
         )
         symversion_record = struct(
             cmd = cmd,
-            object = module_name + ".o",
+            object = unit.object,
         )
         symversion_cmd = cmd
     source_cmd = ctx.actions.declare_file(
-        ctx.label.name + ".external/source_versions/." + module_name + ".o.cmd",
+        ctx.label.name + ".external/source_versions/." + unit.object + ".cmd",
     )
-    source_path = module_name + ".c"
     source_args = ctx.actions.args()
     source_args.add("-depfile", depfile)
-    source_args.add("-object", module_name + ".o")
+    source_args.add("-object", unit.object)
     source_args.add("-out", source_cmd)
-    source_args.add("-primary", source_path)
-    source_inputs = [depfile, source]
+    source_args.add("-primary", unit.path)
+    source_inputs = [depfile] + [path_file.file for path_file in local_files]
     if symversion_cmd != None:
         source_args.add("-symversions", symversion_cmd)
         source_inputs.append(symversion_cmd)
-    source_args.add("-physical")
-    source_args.add(source)
-    source_args.add("-canonical", source_path)
+    for path_file in local_files:
+        source_args.add("-physical")
+        source_args.add(path_file.file)
+        source_args.add("-canonical", path_file.path)
     path_mapped_run(
         ctx.actions,
         executable = ctx.executable._sourceversioncmd,
@@ -289,10 +293,143 @@ def _compile_external_c(ctx, sdk, source, module_name):
         object = out,
         source_version_record = struct(
             cmd = source_cmd,
-            object = module_name + ".o",
-            path_files = [struct(file = source, path = source_path)],
+            object = unit.object,
         ),
         symversion_record = symversion_record,
+    )
+
+def _external_c_units(ctx, module_name):
+    sources = [source for source in ctx.files.srcs if source.extension == "c"]
+    headers = [header for header in ctx.files.srcs if header.extension == "h"]
+    if not sources:
+        fail("%s requires at least one C source" % ctx.label)
+    if len(sources) == 1:
+        # A single source is the module object itself, as with Kbuild's
+        # obj-m := <module>.o.
+        units = [struct(
+            object = module_name + ".o",
+            path = module_name + ".c",
+            source = sources[0],
+        )]
+    else:
+        # Several sources form a composite module, as with Kbuild's
+        # <module>-y := a.o b.o: one object per source, linked into
+        # <module>.o before modpost.
+        units = []
+        seen = {}
+        for source in sources:
+            stem = source.basename[:-len(".c")]
+            if stem == module_name:
+                fail(
+                    "%s source %s has the module's own name; rename it so the composite %s.o does not contain itself" %
+                    (ctx.label, source.short_path, module_name),
+                )
+            if stem in seen:
+                fail(
+                    "%s sources %s and %s both compile to %s.o" %
+                    (ctx.label, seen[stem].short_path, source.short_path, stem),
+                )
+            seen[stem] = source
+            units.append(struct(
+                object = stem + ".o",
+                path = stem + ".c",
+                source = source,
+            ))
+    local_files = [struct(file = unit.source, path = unit.path) for unit in units]
+    paths = {unit.path: unit.source for unit in units}
+    for header in headers:
+        previous = paths.get(header.basename)
+        if previous != None:
+            fail(
+                "%s files %s and %s share the source-version path %s" %
+                (ctx.label, previous.short_path, header.short_path, header.basename),
+            )
+        paths[header.basename] = header
+        local_files.append(struct(file = header, path = header.basename))
+    include_anchors = []
+    include_dirs = {}
+    for file in sources + headers:
+        if file.dirname not in include_dirs:
+            include_dirs[file.dirname] = True
+            include_anchors.append(directory_anchor(file))
+    return struct(
+        composite = len(units) > 1,
+        include_anchors = include_anchors,
+        local_files = local_files,
+        units = units,
+    )
+
+def _link_external_objects(ctx, sdk, objects, out):
+    args = ctx.actions.args()
+    args.add_all(sdk.target_link_flags)
+    args.add_all([
+        "-fuse-ld=lld",
+        "-nostdlib",
+        "-r",
+    ])
+    args.add("-o")
+    args.add(out)
+    args.add_all(objects)
+    path_mapped_run(
+        ctx.actions,
+        executable = sdk.target.linker,
+        inputs = depset(objects, transitive = [sdk.target.cc_toolchain.all_files]),
+        outputs = [out],
+        arguments = [args],
+        mnemonic = "LinuxCModuleCompositeLink",
+        progress_message = "Linking out-of-tree C Linux module objects %{label}",
+    )
+    return out
+
+def _compile_external_c_module(ctx, sdk, module_name):
+    c_units = _external_c_units(ctx, module_name)
+    objtool_mode = "module-member" if c_units.composite else "module"
+    compiled = [
+        _compile_external_c(
+            ctx,
+            sdk,
+            unit,
+            module_name,
+            c_units.include_anchors,
+            c_units.local_files,
+            objtool_mode,
+        )
+        for unit in c_units.units
+    ]
+    if not c_units.composite:
+        preliminary = compiled[0].object
+    else:
+        module_object = ctx.label.name + ".external/" + module_name + ".o"
+        root = linux_module_actions.module_root_needs_objtool(
+            sdk.config,
+            struct(module_root_kind = "composite"),
+        )
+        linked = ctx.actions.declare_file(module_object + (".linked" if root else ""))
+        _link_external_objects(ctx, sdk, [unit.object for unit in compiled], linked)
+        preliminary = linked
+        if root:
+            # Kbuild delays objtool for composite modules to the linked
+            # object when LTO or IBT is enabled.
+            preliminary = linux_module_actions.process_objtool(
+                ctx,
+                sdk.config,
+                sdk.objtool,
+                linked,
+                ctx.actions.declare_file(module_object),
+                "module",
+                "LinuxCModuleObjtool",
+                "Processing out-of-tree C Linux module with objtool %{label}",
+            )
+    return struct(
+        leaves = [unit.object for unit in c_units.units],
+        local_files = c_units.local_files,
+        object = preliminary,
+        source_version_records = [unit.source_version_record for unit in compiled],
+        symversion_records = [
+            unit.symversion_record
+            for unit in compiled
+            if unit.symversion_record != None
+        ],
     )
 
 def _add_rust_sdk_flags(args, sdk, flags):
@@ -337,28 +474,30 @@ def _check_external_modinfo(ctx, preliminary, crate_name, allow_version = False)
     )
     return checked
 
-def _external_modpost(ctx, sdk, preliminary, crate_name, modinfo_check, source_version_record = None, symversion_record = None):
+def _external_modpost(ctx, sdk, preliminary, crate_name, modinfo_check, leaves = None, local_files = [], source_version_records = [], symversion_records = []):
     stage = ctx.label.name + ".external/modpost"
     staged_object = ctx.actions.declare_file(stage + "/" + crate_name + ".o")
     ctx.actions.symlink(output = staged_object, target_file = preliminary)
+    if leaves == None:
+        leaves = [crate_name + ".o"]
     manifest = ctx.actions.declare_file(stage + "/" + crate_name + ".mod")
-    ctx.actions.write(manifest, crate_name + ".o\n")
+    ctx.actions.write(manifest, "".join([leaf + "\n" for leaf in leaves]))
     source_version_inputs = []
-    if source_version_record != None:
+    for record in source_version_records:
         staged_source_cmd = ctx.actions.declare_file(
-            stage + "/" + linux_module_actions.symversion_cmd_path(source_version_record.object),
+            stage + "/" + linux_module_actions.symversion_cmd_path(record.object),
         )
-        ctx.actions.symlink(output = staged_source_cmd, target_file = source_version_record.cmd)
+        ctx.actions.symlink(output = staged_source_cmd, target_file = record.cmd)
         source_version_inputs.append(staged_source_cmd)
-        for path_file in source_version_record.path_files:
-            staged_source = ctx.actions.declare_file(stage + "/" + path_file.path)
-            ctx.actions.symlink(output = staged_source, target_file = path_file.file)
-            source_version_inputs.append(staged_source)
+    for path_file in local_files:
+        staged_source = ctx.actions.declare_file(stage + "/" + path_file.path)
+        ctx.actions.symlink(output = staged_source, target_file = path_file.file)
+        source_version_inputs.append(staged_source)
     symversion_inputs = []
     if sdk.config.config_flags.get("CONFIG_MODVERSIONS") == "y":
-        if symversion_record == None:
+        if not symversion_records:
             fail("%s requires C symbol-version records for CONFIG_MODVERSIONS=y" % ctx.label)
-        if source_version_record == None:
+        if len(source_version_records) != len(leaves):
             fail("%s requires combined source and symbol-version records for CONFIG_MODVERSIONS=y" % ctx.label)
     modules_order = ctx.actions.declare_file(stage + "/modules.order")
     ctx.actions.write(modules_order, crate_name + ".o\n")
@@ -499,11 +638,8 @@ def _linux_cc_module_impl(ctx):
     sdk = ctx.attr.kernel[LinuxModuleSdkInfo]
     if sdk.config.config_flags.get("CONFIG_MODULES") != "y":
         fail("%s requires a kernel with CONFIG_MODULES=y" % ctx.label)
-    if len(ctx.files.srcs) != 1:
-        fail("%s requires exactly one C source" % ctx.label)
-    source = ctx.files.srcs[0]
     module_name = _crate_name(ctx)
-    compiled = _compile_external_c(ctx, sdk, source, module_name)
+    compiled = _compile_external_c_module(ctx, sdk, module_name)
     preliminary = compiled.object
     modinfo_check = _check_external_modinfo(ctx, preliminary, module_name, allow_version = True)
     mod_source, module_symvers = _external_modpost(
@@ -512,8 +648,10 @@ def _linux_cc_module_impl(ctx):
         preliminary,
         module_name,
         modinfo_check,
-        source_version_record = compiled.source_version_record,
-        symversion_record = compiled.symversion_record,
+        leaves = compiled.leaves,
+        local_files = compiled.local_files,
+        source_version_records = compiled.source_version_records,
+        symversion_records = compiled.symversion_records,
     )
     mod_object = _compile_external_mod_source(ctx, sdk, mod_source, module_name)
     linked = _link_module(
@@ -891,7 +1029,7 @@ _linux_cc_module = rule(
             providers = [LinuxModuleSdkInfo],
         ),
         "srcs": attr.label_list(
-            allow_files = [".c"],
+            allow_files = [".c", ".h"],
             mandatory = True,
         ),
         "_modulemodinfo": attr.label(
