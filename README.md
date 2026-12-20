@@ -272,9 +272,9 @@ against kernels produced by `linux.bzl`.
 
 `linux_cc_module(name, kernel, srcs, copts = [], deps = [])` builds one
 out-of-tree C loadable module against a configured kernel with
-`CONFIG_MODULES=y`. The initial public surface accepts exactly one `.c` source;
-`deps` may reference other external modules built against the same configured
-kernel.
+`CONFIG_MODULES=y`. `srcs` holds one or more `.c` sources plus any private
+`.h` headers they include; `deps` may reference other external modules built
+against the same configured kernel.
 
 ```starlark
 load("@linux.bzl", "linux_cc_module")
@@ -283,6 +283,25 @@ linux_cc_module(
     name = "hello_module",
     kernel = "@example_kernel//:kernel",
     srcs = ["hello_module.c"],
+)
+```
+
+A single source is compiled as the module object itself. Several sources form
+a composite module, as with Kbuild's `<module>-y := a.o b.o`: each source is
+compiled to its own object, named after the source's basename, with the
+configured kernel's flags, and the objects are linked into the module object
+before modpost. Symbol versions and source versions are generated for every
+object. Source basenames must be distinct and must differ from the target name.
+
+```starlark
+linux_cc_module(
+    name = "example_module",
+    kernel = "@example_kernel//:kernel",
+    srcs = [
+        "example_module.h",
+        "example_core.c",
+        "example_glue.c",
+    ],
 )
 ```
 
@@ -379,7 +398,7 @@ config architecture that disagrees with the platform-selected target profile.
 | Config variants | Base fragment plus named overlay fragments |
 | Initramfs | Deterministic root-owned `newc` archives |
 | In-tree modules | Loadable `.ko` files plus Kbuild module metadata |
-| Out-of-tree modules | C `.ko` files through `linux_cc_module` on all three profiles; Rust-for-Linux `.ko` files through `linux_module` on x86_64 and aarch64 |
+| Out-of-tree modules | Single- and multi-source C `.ko` files through `linux_cc_module` on all three profiles; Rust-for-Linux `.ko` files through `linux_module` on x86_64 and aarch64 |
 | Module symbol versions | Classic Linux 6.12 and Linux 6.18 basic GENKSYMS for C and assembly objects and C modules |
 | Module source versions | `MODULE_VERSION` for C modules; `CONFIG_MODULE_SRCVERSION_ALL` for in-tree C/assembly modules and out-of-tree C modules |
 | Trusted keyrings | Empty built-in trusted keyring for verification consumers; no embedded certificates or signing keys |
